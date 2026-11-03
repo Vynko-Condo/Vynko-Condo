@@ -5645,7 +5645,7 @@ let supabaseClient = null;
 
 let encomendas = [];
 let moradores = [];
-
+let moradorEmEdicaoId = null;
 let perfil = null;
 
 let ocrWorker = null;
@@ -7382,7 +7382,9 @@ function abrirModalEncomenda() {
 
 
 function abrirModalMorador() {
-
+     
+moradorEmEdicaoId = null;
+     
     limparMensagem(
         "moradorMsg"
     );
@@ -8026,7 +8028,13 @@ function renderMoradores() {
                             >
                                 Ver
                             </button>
-
+<button
+    type="button"
+    class="btn btn-primary btn-sm"
+    onclick="editarMorador('${item.id}')"
+>
+    Editar
+</button>
                         </td>
 
                     </tr>
@@ -8101,41 +8109,68 @@ async function salvarMorador() {
 
     try {
 
-        const {
-            data,
-            error
-        } = await supabaseClient
-            .from(TABELA_MORADORES)
+        const dadosMorador = {
+    nome,
+    email: email || null,
+    whatsapp: whatsapp || null,
+    apto,
+    bloco
+};
+
+let consultaMorador =
+    supabaseClient
+        .from(TABELA_MORADORES);
+
+if (moradorEmEdicaoId) {
+
+    consultaMorador =
+        consultaMorador
+            .update(dadosMorador)
+            .eq("id", moradorEmEdicaoId)
+            .eq("condominio_id", condominioAtual.id);
+
+} else {
+
+    consultaMorador =
+        consultaMorador
             .insert({
+                ...dadosMorador,
+                condominio_id: condominioAtual.id
+            });
+}
 
-                nome,
-
-                email:
-                    email || null,
-
-                whatsapp:
-                    whatsapp || null,
-
-                apto,
-
-                bloco,
-
-                condominio_id:
-                    condominioAtual.id
-
-            })
-            .select()
-            .single();
-
+const {
+    data,
+    error
+} = await consultaMorador
+    .select()
+    .single();
 
         if (error) {
             throw error;
         }
 
 
-        moradores.unshift(
-            data
+       if (moradorEmEdicaoId) {
+
+    const indice =
+        moradores.findIndex(
+            item =>
+                String(item.id) ===
+                String(moradorEmEdicaoId)
         );
+
+    if (indice !== -1) {
+        moradores[indice] = data;
+    }
+
+    moradorEmEdicaoId = null;
+
+} else {
+
+    moradores.unshift(data);
+
+}
 
 
         fecharModal(
@@ -9746,6 +9781,31 @@ function verDetalhesMorador(
             </div>
         `
     );
+}
+     function editarMorador(id) {
+    const item = moradores.find(
+        registro =>
+            String(registro.id) === String(id)
+    );
+
+    if (!item) {
+        mostrarToast("Morador não encontrado.");
+        return;
+    }
+
+    moradorEmEdicaoId = item.id;
+
+    limparMensagem("moradorMsg");
+    limparFormularioMorador();
+    preencherSelectBlocos("mBloco");
+
+    $("mNome").value = item.nome || "";
+    $("mEmail").value = item.email || "";
+    $("mWhatsapp").value = item.whatsapp || "";
+    $("mBloco").value = item.bloco || "";
+    $("mApto").value = item.apto || "";
+
+    abrirModal("modalMorador");
 }
 
 
