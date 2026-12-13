@@ -5658,6 +5658,7 @@ let blocosCondominio = [];
 let encomendaRetiradaAtual = null;
 
 let fotoEncomendaSelecionada = null;
+let validacaoEnderecoOCR = null;
 
 let codigoCondominioEncontrado = null;
 
@@ -8298,6 +8299,26 @@ async function salvarEncomenda() {
     }
 
 
+    // Proteção: divergências detectadas no OCR exigem confirmação humana.
+    if (validacaoEnderecoOCR?.divergente) {
+        const detalhes = validacaoEnderecoOCR.motivos.join("\n");
+        const confirmar = window.confirm(
+            "ATENÇÃO: a etiqueta apresenta divergência em relação ao cadastro do morador.\n\n" +
+            detalhes +
+            "\n\nConfira fisicamente a etiqueta e confirme o endereço correto antes de continuar.\n" +
+            "Deseja prosseguir mesmo assim?"
+        );
+
+        if (!confirmar) {
+            mostrarMensagem(
+                "encomendaMsg",
+                "Registro interrompido. Corrija ou confirme o endereço com o responsável antes de salvar.",
+                "warning"
+            );
+            return;
+        }
+    }
+
     try {
 
         let fotoUrl = null;
@@ -8986,67 +9007,83 @@ function cruzarOCRComCadastroMorador() {
     const blocoOCR = blocoCampo?.value.trim() || "";
     const aptoOCR = aptoCampo?.value.trim() || "";
 
-    if (!aptoOCR || !blocoOCR) {
+    validacaoEnderecoOCR = null;
+
+    if (!nomeOCR || !Array.isArray(moradores) || moradores.length === 0) {
         if (status) {
             status.textContent =
-                "Leitura concluída. Confira torre e apartamento para localizar o morador.";
+                "Leitura concluída. Não foi possível cruzar o nome com o cadastro; confira os dados manualmente.";
         }
         return;
     }
 
-    if (!Array.isArray(moradores) || moradores.length === 0) {
-        if (status) {
-            status.textContent =
-                "Leitura concluída. Cadastro de moradores indisponível para conferência automática.";
-        }
-        return;
-    }
-
-    const aptoBusca = normalizarBuscaVynko(aptoOCR);
-    const blocosBusca = blocosEquivalentesVynko(blocoOCR);
-
-    const candidatos = moradores.filter(morador => {
-        const aptoCadastro = normalizarBuscaVynko(morador.apto);
-        const blocoCadastro = normalizarBuscaVynko(morador.bloco);
-
-        return aptoCadastro === aptoBusca &&
-            blocosBusca.includes(blocoCadastro);
+    const nomeBusca = normalizarBuscaVynko(nomeOCR);
+    const candidatosNome = moradores.filter(morador => {
+        const nomeCadastro = normalizarBuscaVynko(morador.nome);
+        return nomeCadastro &&
+            (nomeCadastro === nomeBusca ||
+             nomeCadastro.includes(nomeBusca) ||
+             nomeBusca.includes(nomeCadastro));
     });
 
-    if (candidatos.length === 1) {
-        const morador = candidatos[0];
-
-        if (nomeCampo && morador.nome) {
-            nomeCampo.value = morador.nome;
-        }
-
+    if (candidatosNome.length !== 1) {
         if (status) {
-            status.textContent =
-                "✓ Morador localizado no cadastro. Confira os dados antes de salvar.";
+            status.textContent = candidatosNome.length > 1
+                ? "Atenção: existem vários cadastros com nome semelhante. Confira manualmente."
+                : "Nome não localizado de forma única no cadastro. Confira nome, torre e apartamento.";
         }
-
-        console.info("Vynko SmartScan: morador localizado pelo cadastro.", {
-            apto: aptoOCR,
-            torre: blocoOCR
-        });
-
         return;
     }
 
-    if (candidatos.length > 1) {
+    const morador = candidatosNome[0];
+    const aptoCadastro = normalizarBuscaVynko(morador.apto);
+    const aptoEtiqueta = normalizarBuscaVynko(aptoOCR);
+
+    const blocoCadastro = normalizarBuscaVynko(morador.bloco);
+    const blocosEtiqueta = blocosEquivalentesVynko(blocoOCR);
+    const blocoConfere = blocosEtiqueta.includes(blocoCadastro);
+    const aptoConfere = Boolean(aptoEtiqueta && aptoCadastro === aptoEtiqueta);
+
+    const motivos = [];
+
+    if (aptoOCR && !aptoConfere) {
+        motivos.push(
+            `Apartamento da etiqueta: ${aptoOCR}. Apartamento no cadastro: ${morador.apto || "não informado"}.`
+        );
+    }
+
+    if (blocoOCR && !blocoConfere) {
+        motivos.push(
+            `Torre/bloco da etiqueta: ${blocoOCR}. Torre/bloco no cadastro: ${morador.bloco || "não informado"}.`
+        );
+    }
+
+    if (motivos.length) {
+        validacaoEnderecoOCR = {
+            divergente: true,
+            motivos,
+            nome: nomeOCR
+        };
+
         if (status) {
             status.textContent =
-                "Atenção: mais de um cadastro corresponde à torre e ao apartamento. Confirme o morador manualmente.";
+                "⚠ DIVERGÊNCIA DE ENDEREÇO: o nome foi localizado, mas torre ou apartamento não confere com o cadastro. A portaria deve verificar antes de salvar.";
         }
+
+        console.warn("Vynko SmartScan: divergência entre etiqueta e cadastro.", {
+            motivos
+        });
         return;
+    }
+
+    if (nomeCampo && morador.nome) {
+        nomeCampo.value = morador.nome;
     }
 
     if (status) {
         status.textContent =
-            "Leitura concluída, mas não encontrei cadastro correspondente. Confira torre, apartamento e nome.";
+            "✓ Nome, torre e apartamento conferem com o cadastro. Confira os dados antes de salvar.";
     }
-
-    // Não substitui o nome lido pelo OCR quando não há correspondência única.
 }
 
 
