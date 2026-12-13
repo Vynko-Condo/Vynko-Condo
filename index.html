@@ -4425,6 +4425,26 @@ tbody tr:last-child td{
                     </div>
 
 
+                    <div class="form-group">
+
+                        <label for="mapeamentoTorresCondominio">
+                            Identificadores das torres / aliases
+                        </label>
+
+                        <input
+                            id="mapeamentoTorresCondominio"
+                            type="text"
+                            class="form-control"
+                            placeholder="Ex.: 1=Nature; 2=Botanique; 3=Jardin; B=Botanique"
+                        >
+
+                        <small style="display:block;margin-top:7px;color:var(--text-muted,#777)">
+                            Separe por ponto e vírgula. Cada identificador deve apontar para um nome cadastrado em Blocos / Torres. Ex.: 1=Nature.
+                        </small>
+
+                    </div>
+
+
                     <div
                         id="listaBlocosConfig"
                         style="
@@ -5654,6 +5674,7 @@ let ocrWorker = null;
 let condominioAtual = null;
 
 let blocosCondominio = [];
+let mapeamentosTorresCondominio = [];
 
 let encomendaRetiradaAtual = null;
 
@@ -6060,6 +6081,23 @@ async function carregarCondominio() {
             .filter(Boolean);
 
 
+    const {
+        data: mapeamentos,
+        error: mapeamentosError
+    } = await supabaseClient
+        .from("condominio_mapeamento_torres")
+        .select("id,identificador,bloco_nome,ativo")
+        .eq("condominio_id", condominioAtual.id)
+        .eq("ativo", true);
+
+    if (mapeamentosError) {
+        throw new Error(
+            "Não foi possível carregar os identificadores das torres. Verifique se a migração SQL do SmartScan V5 foi aplicada. " + mapeamentosError.message
+        );
+    }
+
+    mapeamentosTorresCondominio = mapeamentos || [];
+
     renderListaBlocos();
 
     preencherDadosCondominio();
@@ -6097,6 +6135,13 @@ function preencherDadosCondominio() {
     if ($("blocosCondominio")) {
         $("blocosCondominio").value =
             blocosCondominio.join(", ");
+    }
+
+    if ($("mapeamentoTorresCondominio")) {
+        $("mapeamentoTorresCondominio").value =
+            mapeamentosTorresCondominio
+                .map(item => `${item.identificador}=${item.bloco_nome}`)
+                .join("; ");
     }
 
 
@@ -7206,6 +7251,7 @@ async function sair() {
     condominioAtual = null;
 
     blocosCondominio = [];
+    mapeamentosTorresCondominio = [];
 
     encomendas = [];
 
@@ -8986,15 +9032,40 @@ function normalizarBuscaVynko(valor) {
         .replace(/[^A-Z0-9]/g, "");
 }
 
+function resolverIdentificadorTorreVynko(identificador) {
+    const chave = normalizarBuscaVynko(identificador);
+    if (!chave) return "";
+
+    const mapeamento = (mapeamentosTorresCondominio || []).find(item =>
+        normalizarBuscaVynko(item.identificador) === chave
+    );
+
+    if (mapeamento?.bloco_nome) return mapeamento.bloco_nome;
+
+    const blocoDireto = (blocosCondominio || []).find(item =>
+        normalizarBuscaVynko(item) === chave
+    );
+
+    return blocoDireto || "";
+}
+
 function blocosEquivalentesVynko(bloco) {
-    const b = normalizarBuscaVynko(bloco);
+    const valor = String(bloco || "").trim();
+    const normalizado = normalizarBuscaVynko(valor);
+    if (!normalizado) return [];
 
-    if (b === "BOTANIQUE" || b === "2" || b === "BLOCO2" || b === "TORRE2") {
-        return ["BOTANIQUE", "2", "BLOCO2", "TORRE2"];
-    }
+    const equivalentes = new Set([normalizado]);
+    const resolvido = resolverIdentificadorTorreVynko(valor);
+    if (resolvido) equivalentes.add(normalizarBuscaVynko(resolvido));
 
-    // Para as demais torres, só compara o valor efetivamente cadastrado.
-    return b ? [b] : [];
+    // Também aceita nomes cadastrados e seus identificadores alternativos.
+    (mapeamentosTorresCondominio || []).forEach(item => {
+        if (normalizarBuscaVynko(item.bloco_nome) === normalizado) {
+            equivalentes.add(normalizarBuscaVynko(item.identificador));
+        }
+    });
+
+    return [...equivalentes];
 }
 
 function cruzarOCRComCadastroMorador() {
@@ -9160,130 +9231,50 @@ function analisarTextoOCR(texto) {
        Não procurar simplesmente "A", "B", etc.
        Isso fazia o OCR colocar "A" no campo.
 
-       MAPEAMENTO CONFIRMADO: BLOCO 2 = BOTANIQUE
+       MAPEAMENTO CONFIGURÁVEL POR CONDOMÍNIO
     ===================================================== */
 
     let blocoEncontrado = null;
 
+    // Primeiro procura os nomes oficiais configurados para este condomínio.
+    for (const bloco of (blocosCondominio || [])) {
+        const nomeNormalizado = String(bloco)
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .toUpperCase()
+            .trim();
 
-    /*
-     * Primeiro procura o nome completo da torre.
-     */
-    if (
-        /\bBOTANIQUE\b/.test(
-            textoNormalizado
-        )
-    ) {
+        if (nomeNormalizado.length < 2) continue;
 
-        blocoEncontrado = "BOTANIQUE";
+        const regexNome = new RegExp(
+            "\\b" + nomeNormalizado.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b"
+        );
 
+        if (regexNome.test(textoNormalizado)) {
+            blocoEncontrado = bloco;
+            break;
+        }
     }
 
-
-    /*
-     * Depois procura BLOCO/TORRE + número.
-     */
+    // Em seguida, procura identificadores explícitos: TORRE 1, BLOCO B etc.
+    // A tradução depende exclusivamente do cadastro do condomínio atual.
     if (!blocoEncontrado) {
+        const identificadores = [...(mapeamentosTorresCondominio || [])]
+            .sort((a, b) => String(b.identificador).length - String(a.identificador).length);
 
-        const blocoNumero =
-            textoNormalizado.match(
-                /\b(?:BLOCO|TORRE)\s*[:\-]?\s*(\d{1,2})\b/
-            );
+        for (const item of identificadores) {
+            const id = String(item.identificador || "").trim()
+                .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
+            if (!id) continue;
 
-        if (
-            blocoNumero &&
-            blocoNumero[1]
-        ) {
-
-            const numeroBloco =
-                blocoNumero[1];
-
-            if (
-                numeroBloco === "2"
-            ) {
-
-                blocoEncontrado =
-                    "BOTANIQUE";
+            const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const padrao = new RegExp("\\b(?:TORRE|BLOCO)\\s*[:\-]?\\s*" + escaped + "\\b");
+            if (padrao.test(textoNormalizado)) {
+                blocoEncontrado = item.bloco_nome;
+                break;
             }
         }
     }
-
-
-    /*
-     * Também aceita a informação no formato:
-     * "BLOCO 2"
-     * mesmo quando o OCR separa as palavras.
-     */
-    if (!blocoEncontrado) {
-
-        const possuiBloco2 =
-            /\bBLOCO\s+2\b/.test(
-                textoNormalizado
-            );
-
-        if (possuiBloco2) {
-
-            blocoEncontrado =
-                "BOTANIQUE";
-        }
-    }
-
-
-    /*
-     * Só procura outros nomes de blocos se eles
-     * tiverem mais de uma letra.
-     *
-     * Isso evita pegar "A" perdido na etiqueta.
-     */
-    if (!blocoEncontrado) {
-
-        if (
-            typeof blocosCondominio !==
-            "undefined" &&
-            Array.isArray(
-                blocosCondominio
-            )
-        ) {
-
-            blocoEncontrado =
-                blocosCondominio.find(
-                    bloco => {
-
-                        const nomeBloco =
-                            String(bloco)
-                                .normalize("NFD")
-                                .replace(
-                                    /[\u0300-\u036f]/g,
-                                    ""
-                                )
-                                .toUpperCase()
-                                .trim();
-
-                        if (
-                            nomeBloco.length < 2
-                        ) {
-                            return false;
-                        }
-
-                        const regex =
-                            new RegExp(
-                                "\\b" +
-                                nomeBloco
-                                    .replace(
-                                        /[.*+?^${}()|[\]\\]/g,
-                                        "\\$&"
-                                    ) +
-                                "\\b"
-                            );
-
-                        return regex.test(
-                            textoNormalizado
-                        );
-                    }
-                );
-        }
-    }
-
 
     if (
         blocoEncontrado &&
@@ -9323,9 +9314,11 @@ function analisarTextoOCR(texto) {
 /* APTO 1804 */
 const padroesApto = [
 
-    /\b(?:APTO|APT|APARTAMENTO|UNIDADE)\s*[:\-]?\s*(\d{4,5})\b/i,
+    // Apartamentos com 3 a 5 dígitos e complemento por letra:
+    // "AP 802-B", "APTO 1804", "APARTAMENTO 1201 A".
+    /\b(?:APTO|APT|APARTAMENTO|UNIDADE|AP)\s*[:\-]?\s*(\d{3,5}(?:\s*[-/]?\s*[A-Z])?)\b/i,
 
-    /\b(\d{4,5})\s*[-,]?\s*(?:APTO|APT|APARTAMENTO|UNIDADE)\b/i
+    /\b(\d{3,5}(?:\s*[-/]?\s*[A-Z])?)\s*[-,]?\s*(?:APTO|APT|APARTAMENTO|UNIDADE|AP)\b/i
 
 ];
 
@@ -9340,7 +9333,7 @@ for (const regex of padroesApto) {
     ) {
 
         aptoEncontrado =
-            match[1];
+            match[1].replace(/\s+/g, "").replace("/", "-");
 
         break;
     }
@@ -11324,6 +11317,10 @@ async function salvarConfiguracoes() {
         $("blocosCondominio")?.value ||
         "";
 
+    const mapeamentosTexto =
+        $("mapeamentoTorresCondominio")?.value ||
+        "";
+
 
     if (!nome) {
 
@@ -11479,6 +11476,59 @@ async function salvarConfiguracoes() {
                             true
                     });
             }
+        }
+
+
+        const novosMapeamentos = mapeamentosTexto
+            .split(/[;\n]+/)
+            .map(item => item.trim())
+            .filter(Boolean)
+            .map(item => {
+                const separador = item.indexOf("=");
+                if (separador < 1) {
+                    throw new Error(`Mapeamento inválido: "${item}". Use identificador=nome da torre.`);
+                }
+                return {
+                    identificador: item.slice(0, separador).trim().toUpperCase(),
+                    bloco_nome: item.slice(separador + 1).trim()
+                };
+            });
+
+        const nomesPermitidos = new Set(blocosUnicos.map(item => item.toUpperCase()));
+        const idsVistos = new Set();
+
+        for (const item of novosMapeamentos) {
+            const chave = item.identificador.replace(/[^A-Z0-9]/g, "");
+            if (!chave || !item.bloco_nome) {
+                throw new Error("Cada mapeamento precisa ter identificador e nome da torre.");
+            }
+            if (!nomesPermitidos.has(item.bloco_nome.toUpperCase())) {
+                throw new Error(`A torre "${item.bloco_nome}" não está na lista Blocos / Torres.`);
+            }
+            if (idsVistos.has(chave)) {
+                throw new Error(`O identificador "${item.identificador}" foi informado mais de uma vez.`);
+            }
+            idsVistos.add(chave);
+        }
+
+        const { error: limparMapeamentosError } = await supabaseClient
+            .from("condominio_mapeamento_torres")
+            .delete()
+            .eq("condominio_id", condominioAtual.id);
+
+        if (limparMapeamentosError) throw limparMapeamentosError;
+
+        if (novosMapeamentos.length) {
+            const { error: inserirMapeamentosError } = await supabaseClient
+                .from("condominio_mapeamento_torres")
+                .insert(novosMapeamentos.map(item => ({
+                    condominio_id: condominioAtual.id,
+                    identificador: item.identificador,
+                    bloco_nome: item.bloco_nome,
+                    ativo: true
+                })));
+
+            if (inserirMapeamentosError) throw inserirMapeamentosError;
         }
 
 
