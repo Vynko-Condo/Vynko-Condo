@@ -15,6 +15,7 @@
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
 
 <!-- =========================================================
      IDENTIDADE VISUAL VYNKO CONDO
@@ -8595,64 +8596,208 @@ function previewFoto(event) {
         arquivo
     );
 }
+/* =========================================================
+   CÂMERA + LEITOR DE CÓDIGOS (SMART SCAN)
+   - Usa BarcodeDetector quando disponível.
+   - Usa ZXing como alternativa.
+   - Mantém a captura da foto para o fluxo já existente.
+========================================================= */
+
+window.vynkoScanState = window.vynkoScanState || {
+    stream: null,
+    animationId: null,
+    detector: null,
+    reader: null,
+    controls: null,
+    lastValue: "",
+    busy: false
+};
+
 async function abrirCameraEncomenda() {
+    const state = window.vynkoScanState;
+
     try {
-        if (!navigator.mediaDevices ||
-            !navigator.mediaDevices.getUserMedia) {
-            alert("A câmera não está disponível neste navegador.");
+        if (!navigator.mediaDevices?.getUserMedia) {
+            alert("A câmera não está disponível. Verifique se o Vynko está aberto em HTTPS e permita o acesso à câmera.");
             return;
         }
 
-       const stream =
-    await navigator.mediaDevices.getUserMedia({
-        video: {
-            facingMode: { ideal: "environment" }
-        }
-    });
+        fecharCameraEncomenda();
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 }
+            }
+        });
+
+        state.stream = stream;
         window.cameraEncomendaStream = stream;
 
         const modal = document.createElement("div");
         modal.id = "modalCameraEncomenda";
         modal.style.cssText =
-            "position:fixed;inset:0;background:rgba(0,0,0,.85);" +
+            "position:fixed;inset:0;background:rgba(3,12,25,.94);" +
             "z-index:99999;display:flex;align-items:center;" +
-            "justify-content:center;padding:20px;";
+            "justify-content:center;padding:14px;";
 
         modal.innerHTML = `
-            <div style="background:white;padding:20px;border-radius:12px;
-                        width:100%;max-width:600px;text-align:center;">
-                <h3>📷 Fotografar encomenda</h3>
-                <video id="videoCameraEncomenda"
-                    autoplay playsinline
-                    style="width:100%;max-height:400px;"></video>
-                <div style="display:flex;gap:10px;justify-content:center;
-                            flex-wrap:wrap;margin-top:15px;">
-                    <button type="button" class="btn btn-primary"
-                        onclick="capturarFotoEncomenda()">
-                        Tirar foto
+            <div style="background:#fff;padding:18px;border-radius:16px;
+                        width:100%;max-width:680px;text-align:center;
+                        max-height:96vh;overflow:auto;">
+                <h3 style="color:#0B2D5B;margin-bottom:8px;">Vynko Smart Scan</h3>
+                <p style="font-size:13px;color:#64748b;margin-bottom:12px;">
+                    Enquadre o código de barras ou QR Code da etiqueta.
+                </p>
+                <div style="position:relative;background:#0b1728;border-radius:12px;overflow:hidden;">
+                    <video id="videoCameraEncomenda" autoplay playsinline muted
+                        style="width:100%;max-height:58vh;object-fit:contain;"></video>
+                    <div aria-hidden="true"
+                        style="position:absolute;left:8%;right:8%;top:40%;height:20%;
+                               border:2px solid #FF7A00;border-radius:10px;
+                               box-shadow:0 0 0 999px rgba(0,0,0,.10);pointer-events:none;">
+                    </div>
+                </div>
+                <div id="vynkoScanStatus" role="status" aria-live="polite"
+                    style="font-size:13px;color:#334155;min-height:38px;padding:10px 4px;">
+                    Iniciando leitura dos códigos...
+                </div>
+                <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:8px;">
+                    <button type="button" class="btn btn-orange" onclick="capturarFotoEncomenda()">
+                        📷 Fotografar etiqueta
                     </button>
-                    <button type="button" class="btn btn-light"
-                        onclick="fecharCameraEncomenda()">
-                        Cancelar
+                    <button type="button" class="btn btn-light" onclick="fecharCameraEncomenda()">
+                        Fechar câmera
                     </button>
                 </div>
+                <p style="font-size:11px;color:#64748b;margin-top:10px;">
+                    A leitura do código preenche o rastreio. A foto continua sendo usada para o OCR e para o registro.
+                </p>
             </div>
         `;
 
         document.body.appendChild(modal);
 
-        document.getElementById("videoCameraEncomenda").srcObject =
-            stream;
+        const video = document.getElementById("videoCameraEncomenda");
+        video.srcObject = stream;
+        await video.play();
+
+        await iniciarLeituraCodigo(video);
 
     } catch (erro) {
         console.error("Erro ao abrir câmera:", erro);
-        alert("Não foi possível abrir a câmera. Verifique a permissão do navegador.");
+        fecharCameraEncomenda();
+        alert("Não foi possível abrir a câmera. Confira a permissão do navegador e tente novamente.");
+    }
+}
+
+async function iniciarLeituraCodigo(video) {
+    const state = window.vynkoScanState;
+    const status = document.getElementById("vynkoScanStatus");
+
+    // Preferência: API nativa do navegador.
+    if ("BarcodeDetector" in window) {
+        try {
+            const formatosDisponiveis = await BarcodeDetector.getSupportedFormats();
+            const desejados = [
+                "qr_code", "code_128", "code_39", "code_93",
+                "codabar", "ean_13", "ean_8", "itf", "upc_a", "upc_e"
+            ];
+            const formatos = desejados.filter(f => formatosDisponiveis.includes(f));
+
+            state.detector = new BarcodeDetector(
+                formatos.length ? { formats: formatos } : undefined
+            );
+
+            if (status) status.textContent =
+                "🔎 Procurando código de barras ou QR Code...";
+
+            const analisarFrame = async () => {
+                if (!state.stream || !video.isConnected || state.busy) return;
+
+                state.animationId = requestAnimationFrame(analisarFrame);
+
+                if (video.readyState < 2) return;
+
+                state.busy = true;
+                try {
+                    const encontrados = await state.detector.detect(video);
+                    if (encontrados?.length) {
+                        const valor = String(encontrados[0].rawValue || "").trim();
+                        if (valor && valor !== state.lastValue) {
+                            state.lastValue = valor;
+                            preencherCodigoLido(valor, encontrados[0].format || "código");
+                        }
+                    }
+                } catch (erro) {
+                    console.debug("Frame não decodificado:", erro);
+                } finally {
+                    state.busy = false;
+                }
+            };
+
+            analisarFrame();
+            return;
+        } catch (erro) {
+            console.warn("BarcodeDetector indisponível; tentando ZXing.", erro);
+        }
+    }
+
+    // Alternativa para navegadores que não oferecem BarcodeDetector.
+    if (window.ZXing?.BrowserMultiFormatReader) {
+        try {
+            state.reader = new ZXing.BrowserMultiFormatReader();
+            if (status) status.textContent =
+                "🔎 Leitor alternativo ativado. Aponte para o código.";
+
+            state.controls = await state.reader.decodeFromVideoElement(
+                video,
+                (resultado, erro) => {
+                    if (resultado) {
+                        const valor = resultado.getText?.() || "";
+                        if (valor && valor !== state.lastValue) {
+                            state.lastValue = valor;
+                            preencherCodigoLido(valor, "código");
+                        }
+                    }
+                }
+            );
+            return;
+        } catch (erro) {
+            console.warn("Falha no leitor ZXing:", erro);
+        }
+    }
+
+    if (status) {
+        status.textContent =
+            "Leitor automático indisponível neste navegador. Fotografe a etiqueta para tentar o OCR.";
+    }
+}
+
+function preencherCodigoLido(valor, formato) {
+    const campo = document.getElementById("eRastreio");
+    const status = document.getElementById("vynkoScanStatus");
+
+    if (campo) {
+        campo.value = valor;
+        campo.dispatchEvent(new Event("input", { bubbles: true }));
+        campo.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    if (status) {
+        status.textContent = "✓ Código identificado (" + formato + "). Confira o conteúdo antes de registrar.";
+        status.style.color = "#15803d";
+    }
+
+    if (typeof mostrarToast === "function") {
+        mostrarToast("Código da etiqueta lido. Confira o rastreio.", "success");
     }
 }
 
 function capturarFotoEncomenda() {
-    const video =
-        document.getElementById("videoCameraEncomenda");
+    const video = document.getElementById("videoCameraEncomenda");
 
     if (!video || !video.videoWidth) {
         alert("Aguarde a câmera iniciar.");
@@ -8663,7 +8808,8 @@ function capturarFotoEncomenda() {
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
 
-    canvas.getContext("2d").drawImage(video, 0, 0);
+    const contexto = canvas.getContext("2d", { willReadFrequently: true });
+    contexto.drawImage(video, 0, 0, canvas.width, canvas.height);
 
     canvas.toBlob(function(blob) {
         if (!blob) {
@@ -8678,28 +8824,50 @@ function capturarFotoEncomenda() {
         );
 
         const campo = document.getElementById("eFoto");
+        if (!campo) return;
 
         const dados = new DataTransfer();
         dados.items.add(arquivo);
         campo.files = dados.files;
 
-        previewFoto({ target: campo });
+        if (typeof previewFoto === "function") {
+            previewFoto({ target: campo });
+        }
+
         fecharCameraEncomenda();
-    }, "image/jpeg", 0.9);
+    }, "image/jpeg", 0.94);
 }
 
 function fecharCameraEncomenda() {
-    if (window.cameraEncomendaStream) {
-        window.cameraEncomendaStream
-            .getTracks()
-            .forEach(track => track.stop());
+    const state = window.vynkoScanState || {};
 
-        window.cameraEncomendaStream = null;
+    if (state.animationId) {
+        cancelAnimationFrame(state.animationId);
+        state.animationId = null;
     }
 
-    const modal =
-        document.getElementById("modalCameraEncomenda");
+    try {
+        state.controls?.stop?.();
+        state.reader?.reset?.();
+    } catch (erro) {
+        console.debug("Leitor finalizado.", erro);
+    }
 
+    state.controls = null;
+    state.reader = null;
+    state.detector = null;
+    state.lastValue = "";
+    state.busy = false;
+
+    const stream = state.stream || window.cameraEncomendaStream;
+    if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+    }
+
+    state.stream = null;
+    window.cameraEncomendaStream = null;
+
+    const modal = document.getElementById("modalCameraEncomenda");
     if (modal) modal.remove();
 }
 
@@ -8786,6 +8954,103 @@ async function executarOCR(
 
 
 /* =========================================================
+   CRUZAMENTO DO OCR COM O CADASTRO DE MORADORES
+========================================================= */
+
+function normalizarBuscaVynko(valor) {
+    return String(valor || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, "");
+}
+
+function blocosEquivalentesVynko(bloco) {
+    const b = normalizarBuscaVynko(bloco);
+
+    if (b === "BOTANIQUE" || b === "2" || b === "BLOCO2" || b === "TORRE2") {
+        return ["BOTANIQUE", "2", "BLOCO2", "TORRE2"];
+    }
+
+    // Para as demais torres, só compara o valor efetivamente cadastrado.
+    return b ? [b] : [];
+}
+
+function cruzarOCRComCadastroMorador() {
+    const nomeCampo = $("eNome");
+    const blocoCampo = $("eBloco");
+    const aptoCampo = $("eApto");
+    const status = $("ocrStatus");
+
+    const nomeOCR = nomeCampo?.value.trim() || "";
+    const blocoOCR = blocoCampo?.value.trim() || "";
+    const aptoOCR = aptoCampo?.value.trim() || "";
+
+    if (!aptoOCR || !blocoOCR) {
+        if (status) {
+            status.textContent =
+                "Leitura concluída. Confira torre e apartamento para localizar o morador.";
+        }
+        return;
+    }
+
+    if (!Array.isArray(moradores) || moradores.length === 0) {
+        if (status) {
+            status.textContent =
+                "Leitura concluída. Cadastro de moradores indisponível para conferência automática.";
+        }
+        return;
+    }
+
+    const aptoBusca = normalizarBuscaVynko(aptoOCR);
+    const blocosBusca = blocosEquivalentesVynko(blocoOCR);
+
+    const candidatos = moradores.filter(morador => {
+        const aptoCadastro = normalizarBuscaVynko(morador.apto);
+        const blocoCadastro = normalizarBuscaVynko(morador.bloco);
+
+        return aptoCadastro === aptoBusca &&
+            blocosBusca.includes(blocoCadastro);
+    });
+
+    if (candidatos.length === 1) {
+        const morador = candidatos[0];
+
+        if (nomeCampo && morador.nome) {
+            nomeCampo.value = morador.nome;
+        }
+
+        if (status) {
+            status.textContent =
+                "✓ Morador localizado no cadastro. Confira os dados antes de salvar.";
+        }
+
+        console.info("Vynko SmartScan: morador localizado pelo cadastro.", {
+            apto: aptoOCR,
+            torre: blocoOCR
+        });
+
+        return;
+    }
+
+    if (candidatos.length > 1) {
+        if (status) {
+            status.textContent =
+                "Atenção: mais de um cadastro corresponde à torre e ao apartamento. Confirme o morador manualmente.";
+        }
+        return;
+    }
+
+    if (status) {
+        status.textContent =
+            "Leitura concluída, mas não encontrei cadastro correspondente. Confira torre, apartamento e nome.";
+    }
+
+    // Não substitui o nome lido pelo OCR quando não há correspondência única.
+}
+
+
+/* =========================================================
    ANALISAR OCR
 ========================================================= */
 
@@ -8831,31 +9096,19 @@ function analisarTextoOCR(texto) {
         $("eNome")
     ) {
 
-        let nome =
-            linhas[
-                indiceDestinatario + 1
-            ].trim();
+        let nome = linhas[indiceDestinatario + 1].trim();
 
-        /*
-         * Remove transportadora que o OCR pode
-         * colocar junto do nome.
-         */
+        // Algumas etiquetas colocam nome, torre e apartamento na mesma linha.
+        // Mantém apenas o trecho anterior aos dados de endereço.
         nome = nome
-    .replace(
-        /\b(SHOPEE|AMAZON|MERCADO LIVRE|MERCADOLIVRE|CORREIOS)\b/gi,
-        ""
-    )
-    .replace(
-        /[\[\]{}()|_=<>~`#@*]+.*$/g,
-        ""
-    )
-    .replace(
-        /\s{2,}/g,
-        " "
-    )
-    .trim();
+            .split(/\b(?:BLOCO|TORRE|APTO|APT|APARTAMENTO|UNIDADE|RUA|AVENIDA|AV\.?)\b/i)[0]
+            .replace(/\b(SHOPEE|AMAZON|MERCADO LIVRE|MERCADOLIVRE|CORREIOS|J&T|TIKTOK)\b/gi, "")
+            .replace(/[\[\]{}()|_=<>~`#@*]+.*$/g, "")
+            .replace(/\s{2,}/g, " ")
+            .trim();
+
         if (
-            nome.length >= 5 &&
+            nome.length >= 2 &&
             /[A-Za-zÀ-Ú]/.test(nome)
         ) {
             $("eNome").value = nome;
@@ -8870,7 +9123,7 @@ function analisarTextoOCR(texto) {
        Não procurar simplesmente "A", "B", etc.
        Isso fazia o OCR colocar "A" no campo.
 
-       BLOCO 2 = BOTANIQUE
+       MAPEAMENTO CONFIRMADO: BLOCO 2 = BOTANIQUE
     ===================================================== */
 
     let blocoEncontrado = null;
@@ -9285,6 +9538,10 @@ if (
         "OCR recebido:",
         texto
     );
+
+    // Cruza torre + apartamento com a lista de moradores já carregada do condomínio.
+    // Só substitui o nome quando existe exatamente uma correspondência.
+    cruzarOCRComCadastroMorador();
 
     console.log(
         "OCR interpretado:",
